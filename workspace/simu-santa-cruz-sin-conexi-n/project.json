@@ -1,0 +1,109 @@
+{
+  "meta": {
+    "id": "simu-santa-cruz-sin-conexi-n",
+    "name": "Simu Santa Cruz — Sin Conexión",
+    "description": "Video promocional dinámico con avatar 3D fantasmita presentando el modo sin conexión de Simu en Santa Cruz de la Sierra.",
+    "category": "Promocional 3D",
+    "brandId": "simu-brand",
+    "createdAt": "2026-12-02T21:31:54.557Z",
+    "updatedAt": "2026-12-02T21:38:31.038Z",
+    "dependencies": {
+      "remotion": "^4.0.0",
+      "@framecode/elements": "^1.2.0"
+    }
+  },
+  "assets": [
+    {
+      "id": "asset-1796247262172-ha7d",
+      "name": "musica-alegre-simu.wav",
+      "type": "audio",
+      "url": "/workspace/simu-santa-cruz-sin-conexi-n/public/musica-alegre-simu.wav",
+      "mimeType": "audio/wav",
+      "sizeBytes": 3704444,
+      "durationSec": 21,
+      "codec": "pcm_s16le",
+      "sampleRate": 44100,
+      "waveformPeaks": [
+        0.138,
+        0.339,
+        0.445,
+        0.333,
+        0.403,
+        0.339,
+        0.274,
+        0.412,
+        0.348,
+        0.447,
+        0.379,
+        0.42,
+        0.27,
+        0.329,
+        0.495,
+        0.319,
+        0.479,
+        0.34,
+        0.414,
+        0.341,
+        0.31,
+        0.445,
+        0.302,
+        0.388,
+        0.367,
+        0.25,
+        0.401,
+        0.309,
+        0.351,
+        0.333,
+        0.402,
+        0.348,
+        0.269,
+        0.368,
+        0.331,
+        0.424,
+        0.309,
+        0.42,
+        0.319,
+        0.332,
+        0.403,
+        0.349,
+        0.46,
+        0.329,
+        0.466,
+        0.419,
+        0.309,
+        0.125
+      ],
+      "note": "ffprobe: 21.00s · 44kHz · pcm_s16le"
+    },
+    {
+      "id": "asset-1796247262297-2qtj",
+      "name": "subtitulos-simu.srt",
+      "type": "subtitle",
+      "url": "/workspace/simu-santa-cruz-sin-conexi-n/public/subtitulos-simu.srt",
+      "mimeType": "text/plain",
+      "sizeBytes": 431,
+      "note": "Archivo local subido al proyecto"
+    },
+    {
+      "id": "asset-1796247509657-jpor",
+      "name": "fantasmita-simu.glb",
+      "type": "model3d",
+      "url": "/workspace/simu-santa-cruz-sin-conexi-n/public/fantasmita-simu.glb",
+      "mimeType": "model/gltf-binary",
+      "sizeBytes": 415892,
+      "note": "GLB v2 · 23 malla(s) · 1 anim."
+    }
+  ],
+  "compositions": [
+    {
+      "id": "simu-santa-cruz-sin-conexi-n-main",
+      "name": "Composición Principal",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "durationInFrames": 630,
+      "backgroundColor": "#131B36",
+      "entryFile": "src/Compositions/MainComposition.tsx"
+    }
+  ]
+}

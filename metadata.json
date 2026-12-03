@@ -1,0 +1,6 @@
+{
+  "name": "FrameCode Studio",
+  "description": "Estudio local de producción audiovisual programática basado en TSX, biblioteca compartida, inspector visual y previsualización determinista.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

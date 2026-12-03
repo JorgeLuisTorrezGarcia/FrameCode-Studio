@@ -1,0 +1,116 @@
+{
+  "meta": {
+    "id": "simu",
+    "name": "SIMU — Sistema Interactivo de Movilidad Urbana",
+    "description": "Presentación y demostración de producto web SIMU utilizando componentes compartidos de @framecode/elements.",
+    "category": "Demostración de Software",
+    "brandId": "simu-brand",
+    "createdAt": "2026-11-28T10:00:00Z",
+    "updatedAt": "2026-12-02T20:11:41.184Z",
+    "dependencies": {
+      "remotion": "^4.0.0",
+      "@framecode/elements": "^1.2.0"
+    }
+  },
+  "assets": [
+    {
+      "id": "asset-simu-logo",
+      "name": "simu-emblema.svg",
+      "type": "svg",
+      "url": "/workspace/simu/public/simu-emblema.svg",
+      "note": "Vector institucional de movilidad urbana"
+    },
+    {
+      "id": "asset-simu-narration",
+      "name": "locucion-intro-simu.wav",
+      "type": "audio",
+      "url": "/workspace/simu/public/audio/locucion-intro.wav",
+      "durationSec": 12,
+      "note": "Pista guía de locución 48kHz"
+    },
+    {
+      "id": "asset-1796138304367-7gh6",
+      "name": "test-tone.wav",
+      "type": "audio",
+      "url": "/workspace/simu/public/test-tone.wav",
+      "mimeType": "audio/wav",
+      "sizeBytes": 120078,
+      "durationSec": 2.5,
+      "codec": "pcm_s16le",
+      "sampleRate": 24000,
+      "waveformPeaks": [
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125,
+        0.125
+      ],
+      "note": "ffprobe: 2.50s · 24kHz · pcm_s16le"
+    }
+  ],
+  "compositions": [
+    {
+      "id": "simu-demo-16x9",
+      "name": "SIMU Demo Principal",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "durationInFrames": 300,
+      "backgroundColor": "#0B1120",
+      "entryFile": "src/Compositions/SimuDemo.tsx"
+    },
+    {
+      "id": "simu-vertical-9x16",
+      "name": "SIMU Cápsula Vertical",
+      "width": 1080,
+      "height": 1920,
+      "fps": 30,
+      "durationInFrames": 180,
+      "backgroundColor": "#0B1120",
+      "entryFile": "src/Compositions/SimuVertical.tsx"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+1
+00:00:00,000 --> 00:00:03,300
+¿Te quedaste sin internet? ¡Tranqui!
+
+2
+00:00:03,300 --> 00:00:06,800
+Ahora podés usar Simu sin conexión.
+
+3
+00:00:06,800 --> 00:00:10,200
+Buscá tu línea de micro,
+
+4
+00:00:10,200 --> 00:00:13,500
+mirá su recorrido
+
+5
+00:00:13,500 --> 00:00:17,200
+y navegá de un punto a otro de la ciudad.
+
+6
+00:00:17,200 --> 00:00:20,800
+¡Así de fácil! Con Simu, seguís en camino incluso sin internet.
