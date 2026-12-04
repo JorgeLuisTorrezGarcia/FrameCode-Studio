@@ -105,9 +105,36 @@ export function extractImportedLibrarySymbols(code: string): string[] {
   return Array.from(symbols);
 }
 
-function parsePropsString(rawProps: string): Record<string, string | number | boolean> {
+function extractTopLevelConstants(
+  code: string
+): Record<string, string | number | boolean> {
+  const constants: Record<string, string | number | boolean> = {};
+  const declRegex =
+    /^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=]+)?\s*=\s*(?:"([^"]*)"|'([^']*)'|`([^`${}]*)`|(true|false)|(-?\d+(?:\.\d+)?))\s*;?/gm;
+  let m: RegExpExecArray | null;
+  while ((m = declRegex.exec(code)) !== null) {
+    const name = m[1];
+    if (m[2] !== undefined) {
+      constants[name] = m[2];
+    } else if (m[3] !== undefined) {
+      constants[name] = m[3];
+    } else if (m[4] !== undefined) {
+      constants[name] = m[4];
+    } else if (m[5] !== undefined) {
+      constants[name] = m[5] === 'true';
+    } else if (m[6] !== undefined) {
+      constants[name] = Number(m[6]);
+    }
+  }
+  return constants;
+}
+
+function parsePropsString(
+  rawProps: string,
+  constants?: Record<string, string | number | boolean>
+): Record<string, string | number | boolean> {
   const props: Record<string, string | number | boolean> = {};
-  // Match key="string", key='string', key={number}, key={true|false}, key={'string'}
+  // Match key="string", key='string', key={number}, key={true|false}, key={'string'}, key={CONST}
   const propRegex =
     /([A-Za-z_][\w]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|\{([^}]+)\})/g;
   let m: RegExpExecArray | null;
@@ -127,9 +154,16 @@ function parsePropsString(rawProps: string): Record<string, string | number | bo
         props[key] = Number(expr);
       } else if (
         (expr.startsWith('"') && expr.endsWith('"')) ||
-        (expr.startsWith("'") && expr.endsWith("'"))
+        (expr.startsWith("'") && expr.endsWith("'")) ||
+        (expr.startsWith('`') && expr.endsWith('`') && !expr.includes('${'))
       ) {
         props[key] = expr.slice(1, -1);
+      } else if (
+        constants &&
+        /^[A-Za-z_$][\w$]*$/.test(expr) &&
+        Object.prototype.hasOwnProperty.call(constants, expr)
+      ) {
+        props[key] = constants[expr];
       } else {
         props[key] = expr;
       }
@@ -155,6 +189,7 @@ function formatPropValue(value: string | number | boolean): string {
  */
 export function extractExplicitElements(code: string): ParsedJsxElement[] {
   const elements: ParsedJsxElement[] = [];
+  const constants = extractTopLevelConstants(code);
   const ignoredTags = new Set([
     'AbsoluteFill',
     'Sequence',
@@ -178,9 +213,9 @@ export function extractExplicitElements(code: string): ParsedJsxElement[] {
   let match: RegExpExecArray | null;
 
   while ((match = seqRegex.exec(code)) !== null) {
-    const seqProps = parsePropsString(match[1]);
+    const seqProps = parsePropsString(match[1], constants);
     const componentName = match[2];
-    const elProps = parsePropsString(match[3]);
+    const elProps = parsePropsString(match[3], constants);
     const line = code.slice(0, match.index).split('\n').length;
     matchedRanges.push([match.index, match.index + match[0].length]);
     elements.push({
@@ -207,7 +242,7 @@ export function extractExplicitElements(code: string): ParsedJsxElement[] {
     if (isInsideMatched) continue;
     const componentName = match[1];
     if (ignoredTags.has(componentName)) continue;
-    const elProps = parsePropsString(match[2]);
+    const elProps = parsePropsString(match[2], constants);
     const line = code.slice(0, start).split('\n').length;
     elements.push({
       index: elements.length,
@@ -221,6 +256,17 @@ export function extractExplicitElements(code: string): ParsedJsxElement[] {
   }
 
   return elements.sort((a, b) => a.line - b.line).map((el, idx) => ({ ...el, index: idx }));
+}
+
+export function computeMaxSequenceEndFrame(code: string): number {
+  const elements = extractExplicitElements(code);
+  let maxEnd = 0;
+  for (const el of elements) {
+    if (!el.hasSequenceWrapper) continue;
+    const end = Math.max(0, el.from) + Math.max(1, el.durationInFrames);
+    if (end > maxEnd) maxEnd = end;
+  }
+  return maxEnd;
 }
 
 interface TagMatch {

@@ -31,6 +31,7 @@ import {
   parseSubtitleFile,
 } from './engine/subtitles';
 import {
+  computeMaxSequenceEndFrame,
   createEmptyCompositionTsx,
   extractExplicitElements,
   insertLibraryElementIntoTsx,
@@ -331,15 +332,31 @@ export default function App() {
     compileTsxCode,
   ]);
 
-  // Deterministic FPS playback loop
+  // Deterministic FPS playback loop synced to requestAnimationFrame clock
   useEffect(() => {
     if (!isPlaying || !activeComposition) return;
-    const intervalMs = 1000 / Math.max(1, activeComposition.fps);
-    const id = window.setInterval(() => {
-      setFrame((prev) => (prev + 1) % activeComposition.durationInFrames);
-    }, intervalMs);
-    return () => window.clearInterval(id);
-  }, [isPlaying, activeComposition]);
+    const safeFps = Math.max(1, activeComposition.fps);
+    const frameMs = 1000 / safeFps;
+    const totalFrames = Math.max(1, activeComposition.durationInFrames);
+    let rafId = 0;
+    let lastTime = performance.now();
+    let accMs = 0;
+
+    const tick = (now: number) => {
+      const delta = Math.min(250, Math.max(0, now - lastTime));
+      lastTime = now;
+      accMs += delta;
+      const advance = Math.floor(accMs / frameMs);
+      if (advance > 0) {
+        accMs -= advance * frameMs;
+        setFrame((prev) => (prev + advance) % totalFrames);
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isPlaying, activeComposition?.fps, activeComposition?.durationInFrames]);
 
   const persistProject = useCallback(
     async (nextProject: StudioProject, immediate = false) => {
@@ -383,10 +400,17 @@ export default function App() {
         setUndoStack((prev) => [...prev.slice(-24), activeComposition.tsxCode]);
         setRedoStack([]);
       }
+      const maxSeqEnd = computeMaxSequenceEndFrame(nextTsx);
+      const nextDuration = Math.min(
+        18000,
+        Math.max(activeComposition.durationInFrames, maxSeqEnd)
+      );
       const nextProject: StudioProject = {
         ...activeProject,
         compositions: activeProject.compositions.map((c) =>
-          c.id === activeComposition.id ? { ...c, tsxCode: nextTsx } : c
+          c.id === activeComposition.id
+            ? { ...c, durationInFrames: nextDuration, tsxCode: nextTsx }
+            : c
         ),
       };
       void persistProject(nextProject, immediate);

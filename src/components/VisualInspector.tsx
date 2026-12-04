@@ -329,7 +329,7 @@ export const VisualInspector: React.FC<VisualInspectorProps> = ({
                     id="seq-from"
                     type="number"
                     min={0}
-                    max={composition.durationInFrames - 1}
+                    max={18000}
                     value={selectedElement.from}
                     onChange={(e) =>
                       onUpdateSequenceTiming(
@@ -349,7 +349,7 @@ export const VisualInspector: React.FC<VisualInspectorProps> = ({
                     id="seq-dur"
                     type="number"
                     min={1}
-                    max={composition.durationInFrames}
+                    max={18000}
                     value={selectedElement.durationInFrames}
                     onChange={(e) =>
                       onUpdateSequenceTiming(

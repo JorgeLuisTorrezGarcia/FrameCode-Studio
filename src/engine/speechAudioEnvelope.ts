@@ -92,6 +92,12 @@ async function decodeEnvelope(audioSrc: string): Promise<Float32Array | null> {
   return task;
 }
 
+export async function preloadSpeechEnvelope(audioSrc?: string): Promise<void> {
+  const cleanSrc = audioSrc?.trim() || '';
+  if (!cleanSrc) return;
+  await decodeEnvelope(cleanSrc);
+}
+
 export function useAudioSpeechEnvelope(audioSrc?: string): {
   envelope: Float32Array | null;
   sampleRateHz: number;

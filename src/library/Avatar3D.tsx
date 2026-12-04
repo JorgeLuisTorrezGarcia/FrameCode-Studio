@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import {
   AbsoluteFill,
   useCurrentFrame,
@@ -29,6 +30,15 @@ export interface Avatar3DProps {
   showBackdropCard?: boolean;
   showSpeechRing?: boolean;
   animationName?: string;
+  syncRender?: boolean;
+  renderNonce?: number;
+  onFrameDrawn?: (info: {
+    renderNonce: number;
+    src: string;
+    frame: number;
+    ok: boolean;
+    error?: string;
+  }) => void;
 }
 
 interface RigBinding {
@@ -56,24 +66,33 @@ const _box = new THREE.Box3();
 const _size = new THREE.Vector3();
 const _center = new THREE.Vector3();
 
+let cachedIsSoftwareGl: boolean | null = null;
+
 function detectSoftwareWebGL(): boolean {
+  if (cachedIsSoftwareGl !== null) return cachedIsSoftwareGl;
   try {
     const probe = document.createElement('canvas');
     const gl = probe.getContext('webgl2') || probe.getContext('webgl');
-    if (!gl) return true;
+    if (!gl) {
+      cachedIsSoftwareGl = true;
+      return true;
+    }
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
     const gpu = String(gl.getParameter(param) || '');
     gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    cachedIsSoftwareGl = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    return cachedIsSoftwareGl;
   } catch {
+    cachedIsSoftwareGl = true;
     return true;
   }
 }
 
-function disposeObjectTree(obj: THREE.Object3D | null) {
+function disposeObjectTree(obj: THREE.Object3D | null, forceShared = false) {
   if (!obj) return;
   obj.traverse((child) => {
+    if (!forceShared && child.userData?.__sharedCacheAsset) return;
     const mesh = child as THREE.Mesh;
     if (mesh.geometry) {
       mesh.geometry.dispose();
@@ -99,6 +118,174 @@ function disposeMaterialTextures(mat: THREE.Material) {
   std.metalnessMap?.dispose();
   std.emissiveMap?.dispose();
   std.aoMap?.dispose();
+}
+
+interface CachedGltfAsset {
+  scene: THREE.Group;
+  animations: THREE.AnimationClip[];
+}
+
+const gltfAssetCache = new Map<string, Promise<CachedGltfAsset>>();
+const MAX_GLTF_CACHE_ENTRIES = 12;
+
+function loadCachedGltf(url: string): Promise<CachedGltfAsset> {
+  const existing = gltfAssetCache.get(url);
+  if (existing) {
+    gltfAssetCache.delete(url);
+    gltfAssetCache.set(url, existing);
+    return existing;
+  }
+
+  const task = new Promise<CachedGltfAsset>((resolve, reject) => {
+    const loader = new GLTFLoader();
+    const dracoLoader = new DRACOLoader();
+    dracoLoader.setDecoderPath('/vendor/draco/');
+    loader.setDRACOLoader(dracoLoader);
+
+    loader.load(
+      url,
+      (gltf: GLTF) => {
+        dracoLoader.dispose();
+        gltf.scene.traverse((obj) => {
+          obj.userData.__sharedCacheAsset = true;
+        });
+        resolve({
+          scene: gltf.scene,
+          animations: gltf.animations || [],
+        });
+      },
+      undefined,
+      (err) => {
+        dracoLoader.dispose();
+        gltfAssetCache.delete(url);
+        reject(
+          err instanceof Error
+            ? err
+            : new Error('No se pudo cargar el modelo .glb')
+        );
+      }
+    );
+  });
+
+  if (gltfAssetCache.size >= MAX_GLTF_CACHE_ENTRIES) {
+    const oldestKey = gltfAssetCache.keys().next().value;
+    if (oldestKey) {
+      const oldPromise = gltfAssetCache.get(oldestKey);
+      gltfAssetCache.delete(oldestKey);
+      oldPromise
+        ?.then((asset) => disposeObjectTree(asset.scene, true))
+        .catch(() => {});
+    }
+  }
+
+  gltfAssetCache.set(url, task);
+  return task;
+}
+
+interface PooledStageCore {
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  renderer: THREE.WebGLRenderer;
+  avatarPivot: THREE.Group;
+  rimLight: THREE.DirectionalLight;
+  envTexture: THREE.Texture | null;
+  isSoftwareGl: boolean;
+  contextLost: boolean;
+}
+
+const webglStagePool: PooledStageCore[] = [];
+const MAX_POOLED_STAGES = 3;
+
+function acquireWebGLStage(): PooledStageCore {
+  while (webglStagePool.length > 0) {
+    const pooled = webglStagePool.pop()!;
+    if (!pooled.contextLost) {
+      pooled.avatarPivot.clear();
+      pooled.avatarPivot.rotation.set(0, 0, 0);
+      pooled.avatarPivot.position.set(0, 0, 0);
+      return pooled;
+    }
+    pooled.envTexture?.dispose();
+    pooled.renderer.dispose();
+  }
+
+  const isSoftwareGl = detectSoftwareWebGL();
+  const renderer = new THREE.WebGLRenderer({
+    alpha: true,
+    antialias: !isSoftwareGl,
+    powerPreference: 'high-performance',
+    preserveDrawingBuffer: true,
+  });
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.1;
+  renderer.setPixelRatio(
+    isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+  );
+  renderer.shadowMap.enabled = !isSoftwareGl;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.setClearColor(0x000000, 0);
+  renderer.domElement.style.width = '100%';
+  renderer.domElement.style.height = '100%';
+  renderer.domElement.style.display = 'block';
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 40);
+  camera.position.set(0, 0.88, 3.3);
+  camera.lookAt(0, 0.82, 0);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
+  scene.environment = envTarget.texture;
+  pmrem.dispose();
+
+  const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x0f172a, 0.85);
+  scene.add(hemiLight);
+
+  const keyLight = new THREE.DirectionalLight(0xfff7ed, 1.9);
+  keyLight.position.set(2.4, 3.2, 3.2);
+  keyLight.castShadow = !isSoftwareGl;
+  scene.add(keyLight);
+
+  const fillLight = new THREE.DirectionalLight(0xe0f2fe, 0.75);
+  fillLight.position.set(-2.6, 1.8, 2.2);
+  scene.add(fillLight);
+
+  const rimLight = new THREE.DirectionalLight(0x38bdf8, 1.6);
+  rimLight.position.set(-1.5, 2.4, -2.8);
+  scene.add(rimLight);
+
+  const avatarPivot = new THREE.Group();
+  scene.add(avatarPivot);
+
+  const stage: PooledStageCore = {
+    scene,
+    camera,
+    renderer,
+    avatarPivot,
+    rimLight,
+    envTexture: envTarget.texture,
+    isSoftwareGl,
+    contextLost: false,
+  };
+
+  renderer.domElement.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    stage.contextLost = true;
+  });
+
+  return stage;
+}
+
+function releaseWebGLStage(stage: PooledStageCore) {
+  stage.avatarPivot.clear();
+  stage.renderer.domElement.remove();
+  if (!stage.contextLost && webglStagePool.length < MAX_POOLED_STAGES) {
+    webglStagePool.push(stage);
+  } else {
+    stage.envTexture?.dispose();
+    stage.renderer.dispose();
+  }
 }
 
 /**
@@ -408,6 +595,9 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
   showBackdropCard = false,
   showSpeechRing = true,
   animationName = '',
+  syncRender = false,
+  renderNonce = 0,
+  onFrameDrawn,
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
@@ -416,81 +606,44 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [modelVersion, setModelVersion] = useState(0);
+  const loadedKeyRef = useRef<string | null>(null);
+  const onFrameDrawnRef = useRef(onFrameDrawn);
+  onFrameDrawnRef.current = onFrameDrawn;
+  const latestSyncTargetRef = useRef({
+    src: src?.trim() || '',
+    frame,
+    renderNonce,
+  });
+  latestSyncTargetRef.current = {
+    src: src?.trim() || '',
+    frame,
+    renderNonce,
+  };
 
   const threeRef = useRef<{
+    stage: PooledStageCore;
     scene: THREE.Scene;
     camera: THREE.PerspectiveCamera;
     renderer: THREE.WebGLRenderer;
     avatarPivot: THREE.Group;
     rimLight: THREE.DirectionalLight;
     rig: RigBinding | null;
-    envTexture: THREE.Texture | null;
     isSoftwareGl: boolean;
     requestRender: () => void;
     disposeLoop: () => void;
   } | null>(null);
 
-  // Initialize Three.js WebGL stage once inside isolated canvas mount container
+  // Acquire pooled Three.js WebGL stage (reuses compiled RoomEnvironment PMREM across scenes)
   useEffect(() => {
     const mountEl = mountRef.current;
     if (!mountEl) return;
 
-    const isSoftwareGl = detectSoftwareWebGL();
-    const renderer = new THREE.WebGLRenderer({
-      alpha: true,
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
-    });
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.1;
-    renderer.setPixelRatio(
-      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
-    );
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.setClearColor(0x000000, 0);
-    renderer.domElement.style.width = '100%';
-    renderer.domElement.style.height = '100%';
-    renderer.domElement.style.display = 'block';
+    const stage = acquireWebGLStage();
+    const { scene, camera, renderer, avatarPivot, rimLight, isSoftwareGl } = stage;
+    rimLight.color.set(rimLightColor || '#38BDF8');
 
     mountEl.innerHTML = '';
     mountEl.appendChild(renderer.domElement);
-
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 40);
-    camera.position.set(0, 0.88, 3.3);
-    camera.lookAt(0, 0.82, 0);
-
-    // Procedural RoomEnvironment studio reflection
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
-    scene.environment = envTarget.texture;
-    pmrem.dispose();
-
-    // 3-point warm/cool presenter studio rig
-    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x0f172a, 0.85);
-    scene.add(hemiLight);
-
-    const keyLight = new THREE.DirectionalLight(0xfff7ed, 1.9);
-    keyLight.position.set(2.4, 3.2, 3.2);
-    keyLight.castShadow = !isSoftwareGl;
-    scene.add(keyLight);
-
-    const fillLight = new THREE.DirectionalLight(0xe0f2fe, 0.75);
-    fillLight.position.set(-2.6, 1.8, 2.2);
-    scene.add(fillLight);
-
-    const rimLight = new THREE.DirectionalLight(
-      new THREE.Color(rimLightColor || '#38BDF8'),
-      1.6
-    );
-    rimLight.position.set(-1.5, 2.4, -2.8);
-    scene.add(rimLight);
-
-    const avatarPivot = new THREE.Group();
-    scene.add(avatarPivot);
 
     let frameId = 0;
     let renderBusy = false;
@@ -510,7 +663,7 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
               frameId = window.setTimeout(poll, 5);
             } else {
               if (sync) gl.deleteSync(sync);
-              frameId = window.setTimeout(cb, 45);
+              frameId = window.setTimeout(cb, 32);
             }
           };
           frameId = window.setTimeout(poll, 5);
@@ -519,7 +672,7 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
       } catch {
         // Fall through
       }
-      frameId = window.setTimeout(cb, 45);
+      frameId = window.setTimeout(cb, 32);
     };
 
     const requestRender = () => {
@@ -553,13 +706,13 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
     };
 
     threeRef.current = {
+      stage,
       scene,
       camera,
       renderer,
       avatarPivot,
       rimLight,
       rig: null,
-      envTexture: envTarget.texture,
       isSoftwareGl,
       requestRender,
       disposeLoop: () => {
@@ -574,15 +727,14 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
       if (ctx) {
         ctx.disposeLoop();
         if (ctx.rig) {
+          ctx.rig.mixer?.stopAllAction();
           disposeObjectTree(ctx.rig.root);
           disposeObjectTree(ctx.rig.speechRingMesh);
           disposeObjectTree(ctx.rig.speechHaloMesh);
         }
-        ctx.envTexture?.dispose();
-        ctx.renderer.dispose();
+        releaseWebGLStage(ctx.stage);
         threeRef.current = null;
       }
-      mountEl.innerHTML = '';
     };
   }, []);
 
@@ -592,6 +744,9 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
     if (!ctx) return;
 
     let cancelled = false;
+    const trimmedSrc = src?.trim() || '';
+    const targetKey = `${trimmedSrc}::${animationName.trim()}`;
+    loadedKeyRef.current = null;
     setLoadError(null);
 
     const clearPreviousRig = () => {
@@ -651,9 +806,9 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
       ctx.avatarPivot.rotation.y = (rotationY * Math.PI) / 180;
     };
 
-    const trimmedSrc = src?.trim() || '';
+    clearPreviousRig();
+
     if (!trimmedSrc || trimmedSrc === 'procedural-presenter') {
-      clearPreviousRig();
       const proc = createProceduralPresenterRig(accentColor);
       const bound = inspectAndBindRig(proc.group, [], animationName);
       const { ringMesh, haloMesh } = attachSpeechRing(bound.modelHeight);
@@ -666,28 +821,25 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
         speechHaloMesh: haloMesh,
       };
       applyInitialCameraFraming(bound.modelHeight);
+      loadedKeyRef.current = targetKey;
       setModelVersion((v) => v + 1);
-      ctx.requestRender();
+      if (!syncRender) {
+        ctx.requestRender();
+      }
       return;
     }
 
-    const loader = new GLTFLoader();
-    const dracoLoader = new DRACOLoader();
-    dracoLoader.setDecoderPath('/vendor/draco/');
-    loader.setDRACOLoader(dracoLoader);
-
-    loader.load(
-      trimmedSrc,
-      (gltf: GLTF) => {
-        if (cancelled) {
-          disposeObjectTree(gltf.scene);
-          dracoLoader.dispose();
-          return;
-        }
+    loadCachedGltf(trimmedSrc)
+      .then((asset) => {
+        if (cancelled) return;
         clearPreviousRig();
+        const clonedRoot = SkeletonUtils.clone(asset.scene);
+        clonedRoot.traverse((obj) => {
+          obj.userData.__sharedCacheAsset = true;
+        });
         const bound = inspectAndBindRig(
-          gltf.scene,
-          gltf.animations || [],
+          clonedRoot,
+          asset.animations,
           animationName
         );
         const { ringMesh, haloMesh } = attachSpeechRing(bound.modelHeight);
@@ -703,21 +855,32 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
         if (!ctx.isSoftwareGl) {
           ctx.renderer.compile(ctx.scene, ctx.camera);
         }
-        dracoLoader.dispose();
+        loadedKeyRef.current = targetKey;
         setModelVersion((v) => v + 1);
-        ctx.requestRender();
-      },
-      undefined,
-      (err) => {
-        dracoLoader.dispose();
+        if (!syncRender) {
+          ctx.requestRender();
+        }
+      })
+      .catch((err) => {
         if (cancelled) return;
+        loadedKeyRef.current = null;
+        clearPreviousRig();
         const msg =
           err instanceof Error
             ? err.message
             : 'No se pudo cargar el modelo .glb';
         setLoadError(msg);
-      }
-    );
+        if (syncRender) {
+          const target = latestSyncTargetRef.current;
+          onFrameDrawnRef.current?.({
+            renderNonce: target.renderNonce,
+            src: trimmedSrc,
+            frame: target.frame,
+            ok: false,
+            error: msg,
+          });
+        }
+      });
 
     return () => {
       cancelled = true;
@@ -726,8 +889,27 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
 
   // Deterministic frame-by-frame pose, lip-sync, lighting & camera framing update
   useEffect(() => {
+    const trimmedSrc = src?.trim() || '';
+    const targetKey = `${trimmedSrc}::${animationName.trim()}`;
+
+    if (loadError) {
+      if (syncRender) {
+        const timer = window.setTimeout(() => {
+          onFrameDrawnRef.current?.({
+            renderNonce,
+            src: trimmedSrc,
+            frame,
+            ok: false,
+            error: loadError,
+          });
+        }, 0);
+        return () => window.clearTimeout(timer);
+      }
+      return;
+    }
+
     const ctx = threeRef.current;
-    if (!ctx || !ctx.rig) return;
+    if (!ctx || !ctx.rig || loadedKeyRef.current !== targetKey) return;
 
     const rig = ctx.rig;
     const safeFps = Math.max(1, fps);
@@ -851,7 +1033,57 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
       ctx.camera.lookAt(0, h * 0.48, 0);
     }
 
-    ctx.requestRender();
+    ctx.avatarPivot.updateMatrixWorld(true);
+    ctx.camera.updateMatrixWorld(true);
+
+    if (!syncRender) {
+      ctx.requestRender();
+      return;
+    }
+
+    let cancelled = false;
+    const mountEl = mountRef.current;
+    if (mountEl) {
+      const cw = Math.max(64, mountEl.clientWidth);
+      const ch = Math.max(64, mountEl.clientHeight);
+      const dpr = ctx.renderer.getPixelRatio();
+      const targetW = Math.round(cw * dpr);
+      const targetH = Math.round(ch * dpr);
+      if (
+        ctx.renderer.domElement.width !== targetW ||
+        ctx.renderer.domElement.height !== targetH
+      ) {
+        ctx.renderer.setSize(cw, ch, false);
+        ctx.camera.aspect = cw / ch;
+        ctx.camera.updateProjectionMatrix();
+      }
+    }
+
+    ctx.renderer.render(ctx.scene, ctx.camera);
+    try {
+      const gl = ctx.renderer.getContext() as WebGL2RenderingContext;
+      if (typeof gl.finish === 'function') {
+        gl.finish();
+      } else if (typeof gl.flush === 'function') {
+        gl.flush();
+      }
+    } catch {
+      // Ignore WebGL finish errors
+    }
+
+    queueMicrotask(() => {
+      if (cancelled) return;
+      onFrameDrawnRef.current?.({
+        renderNonce,
+        src: trimmedSrc,
+        frame,
+        ok: true,
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [
     frame,
     fps,
@@ -871,6 +1103,11 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
     rimLightColor,
     showSpeechRing,
     modelVersion,
+    src,
+    animationName,
+    loadError,
+    syncRender,
+    renderNonce,
   ]);
 
   const wrapperStyle = getWrapperPlacementStyle(

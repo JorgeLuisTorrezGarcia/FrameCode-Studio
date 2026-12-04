@@ -8,6 +8,7 @@ import {
   insertLibraryElementIntoTsx,
   extractImportedLibrarySymbols,
   createEmptyCompositionTsx,
+  computeMaxSequenceEndFrame,
 } from './tsxSync';
 
 const SAMPLE_TSX = `import React from 'react';
@@ -99,4 +100,66 @@ test('removeElementFromTsx removes target JSX sequence without corrupting siblin
   const remaining = extractExplicitElements(afterRemove);
   assert.equal(remaining.length, 1);
   assert.equal(remaining[0].componentName, 'LowerThird');
+});
+
+test('extractExplicitElements resolves top-level and local constants for src, audioSrc, and Sequence timing', () => {
+  const tsxWithConstants = `import React from 'react';
+import { AbsoluteFill, Audio, Sequence } from 'remotion';
+import { Avatar3D } from '@framecode/elements';
+
+const GHOST_MODEL = '/workspace/simu/public/fantasmita-simu.glb';
+const MUSIC_AUDIO = '/workspace/simu/public/musica.wav';
+const INTRO_DUR = 99;
+const TALKING = true;
+
+export const MainComposition: React.FC = () => {
+  const VOICE_AUDIO = \`/workspace/simu/public/voz.wav\`;
+  return (
+    <AbsoluteFill>
+      <Sequence from={0} durationInFrames={630}>
+        <Audio src={MUSIC_AUDIO} role="music" volume={0.32} />
+      </Sequence>
+      <Sequence from={0} durationInFrames={INTRO_DUR}>
+        <Avatar3D src={GHOST_MODEL} audioSrc={VOICE_AUDIO} speaking={TALKING} />
+      </Sequence>
+    </AbsoluteFill>
+  );
+};
+`;
+  const elements = extractExplicitElements(tsxWithConstants);
+  assert.equal(elements.length, 2);
+  assert.equal(elements[0].componentName, 'Audio');
+  assert.equal(elements[0].props.src, '/workspace/simu/public/musica.wav');
+  assert.equal(elements[1].componentName, 'Avatar3D');
+  assert.equal(elements[1].durationInFrames, 99);
+  assert.equal(
+    elements[1].props.src,
+    '/workspace/simu/public/fantasmita-simu.glb'
+  );
+  assert.equal(elements[1].props.audioSrc, '/workspace/simu/public/voz.wav');
+  assert.equal(elements[1].props.speaking, true);
+});
+
+test('computeMaxSequenceEndFrame calculates furthest sequence end including constants', () => {
+  const tsx = `import React from 'react';
+import { AbsoluteFill, Sequence } from 'remotion';
+import { AnimatedTitle } from '@framecode/elements';
+
+const OUTRO_START = 420;
+const OUTRO_LEN = 180;
+
+export const MainComposition: React.FC = () => (
+  <AbsoluteFill>
+    <Sequence from={0} durationInFrames={150}>
+      <AnimatedTitle title="Intro" />
+    </Sequence>
+    <Sequence from={OUTRO_START} durationInFrames={OUTRO_LEN}>
+      <AnimatedTitle title="Outro" />
+    </Sequence>
+  </AbsoluteFill>
+);
+`;
+  assert.equal(computeMaxSequenceEndFrame(tsx), 600);
+  assert.equal(computeMaxSequenceEndFrame(SAMPLE_TSX), 120);
+  assert.equal(computeMaxSequenceEndFrame('export const Empty = () => null;'), 0);
 });

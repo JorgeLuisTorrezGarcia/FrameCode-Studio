@@ -1,0 +1,9 @@
+{
+  "name": "framecode-project-machine-learning",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "remotion": "^4.0.0",
+    "@framecode/elements": "^1.2.0"
+  }
+}

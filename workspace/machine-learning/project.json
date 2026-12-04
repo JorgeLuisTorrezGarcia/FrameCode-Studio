@@ -1,0 +1,28 @@
+{
+  "meta": {
+    "id": "machine-learning",
+    "name": "Machine Learning — Gradiente Descendente",
+    "description": "Cápsula educativa sobre optimización numérica combinando bloques de código, fórmulas y gráficos.",
+    "category": "Educación Técnica",
+    "brandId": "edu-tech-brand",
+    "createdAt": "2026-11-29T14:20:00Z",
+    "updatedAt": "2026-11-29T14:20:00Z",
+    "dependencies": {
+      "remotion": "^4.0.0",
+      "@framecode/elements": "^1.2.0"
+    }
+  },
+  "assets": [],
+  "compositions": [
+    {
+      "id": "ml-gradient-16x9",
+      "name": "Optimización por Gradiente",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "durationInFrames": 240,
+      "backgroundColor": "#090D16",
+      "entryFile": "src/Compositions/GradientLesson.tsx"
+    }
+  ]
+}

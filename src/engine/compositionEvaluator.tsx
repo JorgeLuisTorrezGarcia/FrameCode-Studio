@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   AbsoluteFill,
   Audio,
@@ -148,8 +148,29 @@ export const CompositionStage: React.FC<{
   compiledComponent,
   selectedElementIndex,
 }) => {
-  const validation = validateTsxDeterminism(composition.tsxCode);
-  const explicitElements = extractExplicitElements(composition.tsxCode);
+  const validation = useMemo(
+    () => validateTsxDeterminism(composition.tsxCode),
+    [composition.tsxCode]
+  );
+  const explicitElements = useMemo(
+    () => extractExplicitElements(composition.tsxCode),
+    [composition.tsxCode]
+  );
+  const speechWindows = useMemo(
+    () =>
+      explicitElements
+        .filter(
+          (el) =>
+            el.componentName === 'Audio' &&
+            el.props.role !== 'music' &&
+            !Boolean(el.props.muted)
+        )
+        .map((el) => ({
+          from: el.from,
+          to: el.from + el.durationInFrames,
+        })),
+    [explicitElements]
+  );
 
   if (!validation.valid) {
     return (
@@ -188,17 +209,6 @@ export const CompositionStage: React.FC<{
   }
 
   const RenderedComponent = compiledComponent;
-  const speechWindows = explicitElements
-    .filter(
-      (el) =>
-        el.componentName === 'Audio' &&
-        el.props.role !== 'music' &&
-        !Boolean(el.props.muted)
-    )
-    .map((el) => ({
-      from: el.from,
-      to: el.from + el.durationInFrames,
-    }));
 
   return (
     <RemotionProvider

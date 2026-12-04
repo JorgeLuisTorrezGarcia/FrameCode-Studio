@@ -55,7 +55,11 @@ import {
   probeMediaFile,
   sanitizeUploadFilename,
 } from './src/server/mediaProbe';
-import { renderMp4WithFfmpeg } from './src/server/mp4Renderer';
+import {
+  createStreamingMp4Session,
+  getStreamingMp4Session,
+  renderMp4WithFfmpeg,
+} from './src/server/mp4Renderer';
 import type {
   BrandIdentity,
   LabExperiment,
@@ -252,10 +256,33 @@ async function startServer() {
     }
   );
 
+  const mp4RenderMetaSchema = z.object({
+    fps: z.number().int().min(12).max(60).default(30),
+    totalFrames: z.number().int().min(1).max(18000).optional(),
+    filename: z.string().max(100).optional(),
+    audioTracks: z
+      .array(
+        z.object({
+          src: z.string().min(1).max(300),
+          from: z.number().min(0).max(36000),
+          durationInFrames: z.number().min(1).max(36000),
+          startFrom: z.number().min(0).max(36000).optional(),
+          volume: z.number().min(0).max(2).optional(),
+          playbackRate: z.number().min(0.5).max(2).optional(),
+          muted: z.boolean().optional(),
+          role: z.enum(['narration', 'music']).optional(),
+          ducking: z.boolean().optional(),
+          duckVolume: z.number().min(0.05).max(1).optional(),
+        })
+      )
+      .max(24)
+      .default([]),
+  });
+
   // Server-side FFmpeg MP4 renderer (H.264 + multi-track AAC audio with ducking)
   app.post(
     '/api/projects/:projectId/render-mp4',
-    express.raw({ limit: '120mb', type: () => true }),
+    express.raw({ limit: '250mb', type: () => true }),
     async (req, res) => {
       try {
         const project = readProjectFromDisk(req.params.projectId);
@@ -273,28 +300,6 @@ async function startServer() {
             .json({ error: 'Faltan metadatos de renderizado x-render-meta.' });
         }
 
-        const metaSchema = z.object({
-          fps: z.number().int().min(12).max(60).default(30),
-          filename: z.string().max(100).optional(),
-          audioTracks: z
-            .array(
-              z.object({
-                src: z.string().min(1).max(300),
-                from: z.number().min(0).max(36000),
-                durationInFrames: z.number().min(1).max(36000),
-                startFrom: z.number().min(0).max(36000).optional(),
-                volume: z.number().min(0).max(2).optional(),
-                playbackRate: z.number().min(0.5).max(2).optional(),
-                muted: z.boolean().optional(),
-                role: z.enum(['narration', 'music']).optional(),
-                ducking: z.boolean().optional(),
-                duckVolume: z.number().min(0.05).max(1).optional(),
-              })
-            )
-            .max(24)
-            .default([]),
-        });
-
         let decodedMeta: unknown;
         try {
           decodedMeta = JSON.parse(decodeURIComponent(rawMetaStr));
@@ -304,7 +309,7 @@ async function startServer() {
             .json({ error: 'Cabecera x-render-meta inválida.' });
         }
 
-        const parsedMeta = metaSchema.safeParse(decodedMeta);
+        const parsedMeta = mp4RenderMetaSchema.safeParse(decodedMeta);
         if (!parsedMeta.success) {
           return res
             .status(400)
@@ -344,7 +349,106 @@ async function startServer() {
     }
   );
 
+  // Streaming FFmpeg MP4 chunk upload (low-RAM parallel capture + encoding)
+  app.post(
+    '/api/projects/:projectId/render-mp4/:sessionId/chunk',
+    express.raw({ limit: '50mb', type: () => true }),
+    async (req, res) => {
+      try {
+        const session = getStreamingMp4Session(req.params.sessionId);
+        if (!session || session.projectId !== req.params.projectId) {
+          return res
+            .status(404)
+            .json({ error: 'Sesión de renderizado streaming no encontrada.' });
+        }
+        const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (chunkBuf.length === 0) {
+          return res
+            .status(400)
+            .json({ error: 'Bloque de fotogramas vacío.' });
+        }
+        const framesWritten = await session.writeChunk(chunkBuf);
+        return res.status(200).json({ ok: true, framesWritten });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Error escribiendo fotogramas al stream FFmpeg.';
+        return res.status(500).json({ error: msg });
+      }
+    }
+  );
+
   app.use(express.json({ limit: '4mb' }));
+
+  app.post('/api/projects/:projectId/render-mp4/start', (req, res) => {
+    try {
+      const project = readProjectFromDisk(req.params.projectId);
+      if (!project) {
+        return res.status(404).json({ error: 'Proyecto no encontrado' });
+      }
+      const parsed = mp4RenderMetaSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res
+          .status(400)
+          .json({ error: 'Parámetros iniciales de streaming MP4 inválidos.' });
+      }
+      const session = createStreamingMp4Session({
+        projectId: project.meta.id,
+        fps: parsed.data.fps,
+        totalFrames: parsed.data.totalFrames,
+        audioTracks: parsed.data.audioTracks,
+      });
+      return res.status(201).json({ sessionId: session.id });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'No se pudo iniciar la sesión de streaming FFmpeg.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:projectId/render-mp4/:sessionId/finish', async (req, res) => {
+    const session = getStreamingMp4Session(req.params.sessionId);
+    if (!session || session.projectId !== req.params.projectId) {
+      return res
+        .status(404)
+        .json({ error: 'Sesión de renderizado streaming no encontrada.' });
+    }
+    try {
+      const mp4Buffer = await session.finish();
+      const filenameHint =
+        typeof req.body?.filename === 'string' && req.body.filename.trim()
+          ? req.body.filename.trim()
+          : projectSlugFallback(req.params.projectId);
+      const safeOutName = `${sanitizeSlug(filenameHint) || 'video'}.mp4`;
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeOutName}"`
+      );
+      return res.status(200).send(mp4Buffer);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Error finalizando MP4 en FFmpeg.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:projectId/render-mp4/:sessionId/cancel', (req, res) => {
+    const session = getStreamingMp4Session(req.params.sessionId);
+    if (session && session.projectId === req.params.projectId) {
+      session.abort();
+    }
+    return res.status(200).json({ ok: true });
+  });
+
+  function projectSlugFallback(id: string): string {
+    return sanitizeSlug(id) || 'video';
+  }
 
   // Rename local project asset safely inside public/ and sync TSX references
   app.patch('/api/projects/:projectId/assets/:assetId', (req, res) => {

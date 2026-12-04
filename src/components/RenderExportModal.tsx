@@ -20,7 +20,14 @@ import {
   formatAsSrt,
   formatAsVtt,
 } from '../engine/subtitles';
-import { extractExplicitElements } from '../engine/tsxSync';
+import { preloadSpeechEnvelope } from '../engine/speechAudioEnvelope';
+import { computeMaxSequenceEndFrame, extractExplicitElements } from '../engine/tsxSync';
+import {
+  createWebCodecsMp4Session,
+  createWebCodecsWebmSession,
+  probeWebCodecsMp4Support,
+  probeWebCodecsWebmSupport,
+} from '../engine/webcodecsExporter';
 import { Avatar3D } from '../library/Avatar3D';
 import type {
   CompositionConfig,
@@ -38,10 +45,24 @@ interface RenderExportModalProps {
 interface OffscreenAvatarState {
   localFrame: number;
   durationInFrames: number;
+  renderNonce: number;
   props: Record<string, unknown>;
 }
 
-const MAX_EXPORT_FRAMES = 480;
+const MAX_EXPORT_FRAMES = 18000;
+const STREAM_CHUNK_FRAMES = 12;
+
+function yieldWithoutTimerClamp(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof MessageChannel === 'function') {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    } else {
+      window.setTimeout(resolve, 0);
+    }
+  });
+}
 
 function evenDim(n: number): number {
   return Math.max(2, Math.floor(n / 2) * 2);
@@ -117,6 +138,7 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
   >('idle');
   const [renderError, setRenderError] = useState<string | null>(null);
   const [progressFrame, setProgressFrame] = useState(0);
+  const [renderEngineLabel, setRenderEngineLabel] = useState<string>('');
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [outputFormat, setOutputFormat] = useState<'mp4' | 'webm'>('mp4');
   const [avatarState, setAvatarState] = useState<OffscreenAvatarState | null>(
@@ -125,6 +147,14 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
 
   const cancelRef = useRef(false);
   const avatarHostRef = useRef<HTMLDivElement | null>(null);
+  const avatarNonceRef = useRef(0);
+  const streamSessionIdRef = useRef<string | null>(null);
+  const avatarWaiterRef = useRef<{
+    nonce: number;
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timeoutId: number;
+  } | null>(null);
 
   const [exportMode, setExportMode] = useState<'self-contained' | 'workspace'>(
     'self-contained'
@@ -148,22 +178,82 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
 
   useEffect(() => {
     return () => {
+      if (avatarWaiterRef.current) {
+        window.clearTimeout(avatarWaiterRef.current.timeoutId);
+        avatarWaiterRef.current = null;
+      }
       if (videoUrl) URL.revokeObjectURL(videoUrl);
     };
   }, [videoUrl]);
 
   if (!isOpen) return null;
 
-  const totalFramesToRender = Math.min(
+  const effectiveDurationFrames = Math.max(
     composition.durationInFrames,
+    computeMaxSequenceEndFrame(composition.tsxCode)
+  );
+  const totalFramesToRender = Math.min(
+    effectiveDurationFrames,
     MAX_EXPORT_FRAMES
   );
 
-  const waitRenderTick = (ms: number) =>
-    new Promise<void>((resolve) => {
-      window.setTimeout(() => {
-        window.requestAnimationFrame(() => resolve());
-      }, ms);
+  const clearPendingAvatarWaiter = (reason?: string) => {
+    if (!avatarWaiterRef.current) return;
+    const pending = avatarWaiterRef.current;
+    avatarWaiterRef.current = null;
+    window.clearTimeout(pending.timeoutId);
+    if (reason) {
+      pending.reject(new Error(reason));
+    }
+  };
+
+  const handleAvatarFrameDrawn = (info: {
+    renderNonce: number;
+    src: string;
+    frame: number;
+    ok: boolean;
+    error?: string;
+  }) => {
+    const waiter = avatarWaiterRef.current;
+    if (!waiter || waiter.nonce !== info.renderNonce) return;
+    window.clearTimeout(waiter.timeoutId);
+    avatarWaiterRef.current = null;
+    if (info.ok) {
+      waiter.resolve();
+    } else {
+      waiter.reject(
+        new Error(
+          `No se pudo renderizar el modelo 3D (${info.src || 'procedural'}): ${info.error || 'error cargando escena 3D'}`
+        )
+      );
+    }
+  };
+
+  const waitForAvatarRender = (
+    localFrame: number,
+    durationInFrames: number,
+    props: Record<string, unknown>
+  ) =>
+    new Promise<void>((resolve, reject) => {
+      clearPendingAvatarWaiter('Captura 3D reemplazada por un nuevo fotograma.');
+      const nonce = ++avatarNonceRef.current;
+      const timeoutId = window.setTimeout(() => {
+        if (avatarWaiterRef.current?.nonce === nonce) {
+          avatarWaiterRef.current = null;
+          reject(
+            new Error(
+              'Tiempo de espera agotado al cargar o renderizar el modelo 3D (<Avatar3D>).'
+            )
+          );
+        }
+      }, 15000);
+      avatarWaiterRef.current = { nonce, resolve, reject, timeoutId };
+      setAvatarState({
+        localFrame,
+        durationInFrames,
+        renderNonce: nonce,
+        props,
+      });
     });
 
   const drawFrame2D = async (
@@ -171,8 +261,7 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
     f: number,
     renderW: number,
     renderH: number,
-    elements: ReturnType<typeof extractExplicitElements>,
-    hasSeenAvatarGlbRef: { current: boolean }
+    elements: ReturnType<typeof extractExplicitElements>
   ) => {
     const baseUnit = Math.min(renderW, renderH) / 1080;
 
@@ -292,24 +381,25 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
       }
 
       if (el.componentName === 'Avatar3D') {
-        const hasSrc =
-          typeof el.props.src === 'string' && el.props.src.trim().length > 0;
-        const firstWait = !hasSeenAvatarGlbRef.current && hasSrc ? 320 : 48;
-        hasSeenAvatarGlbRef.current = true;
-
-        setAvatarState({
-          localFrame: localF,
-          durationInFrames: el.durationInFrames,
-          props: el.props,
-        });
-        await waitRenderTick(firstWait);
+        await waitForAvatarRender(localF, el.durationInFrames, el.props);
+        if (cancelRef.current) return;
 
         const hostEl = avatarHostRef.current;
         const avatarCanvas = hostEl?.querySelector('canvas');
-        if (hostEl && avatarCanvas) {
+        if (
+          hostEl &&
+          avatarCanvas &&
+          avatarCanvas.width > 0 &&
+          avatarCanvas.height > 0
+        ) {
           const hostRect = hostEl.getBoundingClientRect();
           const canvasRect = avatarCanvas.getBoundingClientRect();
-          if (hostRect.width > 0 && hostRect.height > 0 && canvasRect.width > 0) {
+          if (
+            hostRect.width > 0 &&
+            hostRect.height > 0 &&
+            canvasRect.width > 0 &&
+            canvasRect.height > 0
+          ) {
             const dx =
               ((canvasRect.left - hostRect.left) / hostRect.width) * renderW;
             const dy =
@@ -320,16 +410,22 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
             ctx.save();
             const showBackdropCard = Boolean(el.props.showBackdropCard);
             const accentColor = String(el.props.accentColor ?? '#10B981');
-            const radius = (showBackdropCard ? 22 : 16) * baseUnit;
-            drawRoundedRect(ctx, dx, dy, dw, dh, radius);
-            if (showBackdropCard) {
-              ctx.fillStyle = 'rgba(11, 15, 23, 0.84)';
-              ctx.fill();
-              ctx.strokeStyle = `${accentColor}66`;
-              ctx.lineWidth = Math.max(1, baseUnit * 1.5);
-              ctx.stroke();
+            const radius = showBackdropCard
+              ? 22 * baseUnit
+              : el.props.positionPreset === 'center'
+                ? 0
+                : 16 * baseUnit;
+            if (radius > 0 || showBackdropCard) {
+              drawRoundedRect(ctx, dx, dy, dw, dh, radius);
+              if (showBackdropCard) {
+                ctx.fillStyle = 'rgba(11, 15, 23, 0.84)';
+                ctx.fill();
+                ctx.strokeStyle = `${accentColor}66`;
+                ctx.lineWidth = Math.max(1, baseUnit * 1.5);
+                ctx.stroke();
+              }
+              ctx.clip();
             }
-            ctx.clip();
             ctx.drawImage(avatarCanvas, dx, dy, dw, dh);
             ctx.restore();
           }
@@ -949,6 +1045,16 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
     return { renderW, renderH };
   };
 
+  const abortActiveServerStream = () => {
+    const sid = streamSessionIdRef.current;
+    if (!sid) return;
+    streamSessionIdRef.current = null;
+    void fetch(
+      `/api/projects/${encodeURIComponent(project.meta.id)}/render-mp4/${encodeURIComponent(sid)}/cancel`,
+      { method: 'POST' }
+    ).catch(() => {});
+  };
+
   const startLocalRender = async () => {
     cancelRef.current = false;
     if (videoUrl) URL.revokeObjectURL(videoUrl);
@@ -956,6 +1062,7 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
     setRenderError(null);
     setRenderState('rendering');
     setProgressFrame(0);
+    setRenderEngineLabel('');
     setOutputFormat(renderFormat);
 
     const { renderW, renderH } = computeRenderDimensions();
@@ -970,75 +1077,254 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
     }
 
     const elements = extractExplicitElements(composition.tsxCode);
-    const hasSeenAvatarGlbRef = { current: false };
+    const updateProgressThrottled = (doneFrames: number) => {
+      if (
+        doneFrames === 1 ||
+        doneFrames % 4 === 0 ||
+        doneFrames >= totalFramesToRender
+      ) {
+        setProgressFrame(doneFrames);
+      }
+    };
 
     try {
+      const avatarAudioSources = Array.from(
+        new Set(
+          elements
+            .filter(
+              (el) =>
+                el.componentName === 'Avatar3D' &&
+                typeof el.props.audioSrc === 'string' &&
+                String(el.props.audioSrc).trim().length > 0
+            )
+            .map((el) => String(el.props.audioSrc).trim())
+        )
+      );
+      if (avatarAudioSources.length > 0) {
+        await Promise.all(avatarAudioSources.map((src) => preloadSpeechEnvelope(src)));
+      }
+      if (cancelRef.current) {
+        setRenderState('cancelled');
+        return;
+      }
+
       if (renderFormat === 'mp4') {
-        const jpegFrames: Uint8Array[] = [];
+        const audioTracks = extractMp4AudioTracks(composition.tsxCode);
+        const activeAudioCount = audioTracks.filter((t) => !t.muted).length;
+        const wcSupport = await probeWebCodecsMp4Support({
+          width: renderW,
+          height: renderH,
+          fps: composition.fps,
+          hasAudio: activeAudioCount > 0,
+        });
+
+        let wcSession: Awaited<ReturnType<typeof createWebCodecsMp4Session>> | null = null;
+        if (
+          wcSupport.supported &&
+          wcSupport.videoCodec &&
+          wcSupport.hardwareAcceleration
+        ) {
+          try {
+            wcSession = await createWebCodecsMp4Session({
+              width: renderW,
+              height: renderH,
+              fps: composition.fps,
+              totalFrames: totalFramesToRender,
+              audioTracks,
+              videoCodec: wcSupport.videoCodec,
+              hardwareAcceleration: wcSupport.hardwareAcceleration,
+            });
+          } catch {
+            wcSession = null;
+          }
+        }
+
+        // Tier A: Direct GPU WebCodecs + mp4-muxer (falls back cleanly to FFmpeg if encoding/muxing fails)
+        if (wcSession) {
+          setRenderEngineLabel('GPU WebCodecs');
+          try {
+            for (let f = 0; f < totalFramesToRender; f++) {
+              if (cancelRef.current) {
+                wcSession.abort();
+                clearPendingAvatarWaiter();
+                setAvatarState(null);
+                setRenderState('cancelled');
+                return;
+              }
+              await drawFrame2D(ctx, f, renderW, renderH, elements);
+              if (cancelRef.current) {
+                wcSession.abort();
+                clearPendingAvatarWaiter();
+                setAvatarState(null);
+                setRenderState('cancelled');
+                return;
+              }
+              await wcSession.encodeCanvasFrame(canvas, f);
+              updateProgressThrottled(f + 1);
+              if ((f + 1) % 4 === 0) {
+                await yieldWithoutTimerClamp();
+              }
+            }
+
+            clearPendingAvatarWaiter();
+            setAvatarState(null);
+            if (cancelRef.current) {
+              wcSession.abort();
+              setRenderState('cancelled');
+              return;
+            }
+
+            setRenderState('encoding');
+            const mp4Blob = await wcSession.finalize();
+            if (!cancelRef.current) {
+              setVideoUrl(URL.createObjectURL(mp4Blob));
+              setRenderState('done');
+            }
+            return;
+          } catch (wcErr) {
+            wcSession.abort();
+            clearPendingAvatarWaiter();
+            setAvatarState(null);
+            if (cancelRef.current) {
+              setRenderState('cancelled');
+              return;
+            }
+            console.warn('WebCodecs MP4 falló, cambiando a Streaming FFmpeg:', wcErr);
+            setRenderState('rendering');
+            setProgressFrame(0);
+          }
+        }
+
+        // Tier B: Streaming FFmpeg image2pipe (capture & H.264/AAC encoding run in parallel)
+        setRenderEngineLabel('Streaming FFmpeg');
+        const startRes = await fetch(
+          `/api/projects/${encodeURIComponent(project.meta.id)}/render-mp4/start`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fps: composition.fps,
+              totalFrames: totalFramesToRender,
+              filename: `${project.meta.id}-${composition.id}`,
+              audioTracks,
+            }),
+          }
+        );
+
+        if (!startRes.ok) {
+          const errData = await startRes.json().catch(() => ({}));
+          throw new Error(
+            errData.error || 'No se pudo iniciar el pipeline streaming FFmpeg.'
+          );
+        }
+
+        const { sessionId } = (await startRes.json()) as { sessionId: string };
+        streamSessionIdRef.current = sessionId;
+
+        let pendingBatch: Uint8Array[] = [];
+        let pendingUpload: Promise<void> = Promise.resolve();
+        let uploadError: Error | null = null;
+
+        const enqueueBatchUpload = (batch: Uint8Array[]) => {
+          if (batch.length === 0) return;
+          const packed = packLengthPrefixedFrames(batch);
+          pendingUpload = pendingUpload.then(async () => {
+            if (cancelRef.current || uploadError) return;
+            const chunkRes = await fetch(
+              `/api/projects/${encodeURIComponent(project.meta.id)}/render-mp4/${encodeURIComponent(sessionId)}/chunk`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: new Blob([packed.slice()], {
+                  type: 'application/octet-stream',
+                }),
+              }
+            );
+            if (!chunkRes.ok) {
+              const errData = await chunkRes.json().catch(() => ({}));
+              throw new Error(
+                errData.error || 'Error enviando bloque de fotogramas a FFmpeg.'
+              );
+            }
+          }).catch((err) => {
+            if (!uploadError) {
+              uploadError = err instanceof Error ? err : new Error(String(err));
+            }
+          });
+        };
+
         for (let f = 0; f < totalFramesToRender; f++) {
+          if (uploadError) throw uploadError;
           if (cancelRef.current) {
+            abortActiveServerStream();
+            clearPendingAvatarWaiter();
             setAvatarState(null);
             setRenderState('cancelled');
             return;
           }
-          await drawFrame2D(
-            ctx,
-            f,
-            renderW,
-            renderH,
-            elements,
-            hasSeenAvatarGlbRef
-          );
+          await drawFrame2D(ctx, f, renderW, renderH, elements);
+          if (cancelRef.current) {
+            abortActiveServerStream();
+            clearPendingAvatarWaiter();
+            setAvatarState(null);
+            setRenderState('cancelled');
+            return;
+          }
           const blob = await new Promise<Blob | null>((resolve) =>
-            canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.9)
+            canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.86)
           );
           if (!blob) {
             throw new Error(`No se pudo capturar el fotograma ${f}`);
           }
-          jpegFrames.push(new Uint8Array(await blob.arrayBuffer()));
-          setProgressFrame(f + 1);
-          await new Promise((r) => setTimeout(r, 4));
+          pendingBatch.push(new Uint8Array(await blob.arrayBuffer()));
+          if (pendingBatch.length >= STREAM_CHUNK_FRAMES) {
+            const toSend = pendingBatch;
+            pendingBatch = [];
+            enqueueBatchUpload(toSend);
+          }
+          updateProgressThrottled(f + 1);
+          if ((f + 1) % 4 === 0) {
+            await yieldWithoutTimerClamp();
+          }
         }
 
+        if (pendingBatch.length > 0) {
+          enqueueBatchUpload(pendingBatch);
+          pendingBatch = [];
+        }
+
+        clearPendingAvatarWaiter();
         setAvatarState(null);
         if (cancelRef.current) {
+          abortActiveServerStream();
           setRenderState('cancelled');
           return;
         }
 
         setRenderState('encoding');
-        const packed = packLengthPrefixedFrames(jpegFrames);
-        const audioTracks = extractMp4AudioTracks(composition.tsxCode);
-        const metaPayload = encodeURIComponent(
-          JSON.stringify({
-            fps: composition.fps,
-            filename: `${project.meta.id}-${composition.id}`,
-            audioTracks,
-          })
-        );
+        await pendingUpload;
+        if (uploadError) throw uploadError;
 
-        const res = await fetch(
-          `/api/projects/${encodeURIComponent(project.meta.id)}/render-mp4`,
+        const finishRes = await fetch(
+          `/api/projects/${encodeURIComponent(project.meta.id)}/render-mp4/${encodeURIComponent(sessionId)}/finish`,
           {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'x-render-meta': metaPayload,
-            },
-            body: new Blob([packed.slice()], {
-              type: 'application/octet-stream',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              filename: `${project.meta.id}-${composition.id}`,
             }),
           }
         );
+        streamSessionIdRef.current = null;
 
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
+        if (!finishRes.ok) {
+          const errData = await finishRes.json().catch(() => ({}));
           throw new Error(
             errData.error || 'Error codificando MP4 en servidor FFmpeg.'
           );
         }
 
-        const mp4Blob = await res.blob();
+        const mp4Blob = await finishRes.blob();
         if (!cancelRef.current) {
           setVideoUrl(URL.createObjectURL(mp4Blob));
           setRenderState('done');
@@ -1046,51 +1332,182 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
         return;
       }
 
-      // Fast WebM fallback in browser
-      const stream = canvas.captureStream(composition.fps);
+      // Tier A WebM: Deterministic WebCodecs VP9/VP8 + webm-muxer (exact frame timestamps, zero dropped frames)
+      const webmWcSupport = await probeWebCodecsWebmSupport({
+        width: renderW,
+        height: renderH,
+        fps: composition.fps,
+      });
+      if (
+        webmWcSupport.supported &&
+        webmWcSupport.videoCodec &&
+        webmWcSupport.hardwareAcceleration
+      ) {
+        let webmSession: ReturnType<typeof createWebCodecsWebmSession> | null =
+          null;
+        try {
+          webmSession = createWebCodecsWebmSession({
+            width: renderW,
+            height: renderH,
+            fps: composition.fps,
+            videoCodec: webmWcSupport.videoCodec,
+            hardwareAcceleration: webmWcSupport.hardwareAcceleration,
+          });
+          setRenderEngineLabel('GPU WebCodecs WebM');
+          for (let f = 0; f < totalFramesToRender; f++) {
+            if (cancelRef.current) {
+              webmSession.abort();
+              clearPendingAvatarWaiter();
+              setAvatarState(null);
+              setRenderState('cancelled');
+              return;
+            }
+            await drawFrame2D(ctx, f, renderW, renderH, elements);
+            if (cancelRef.current) {
+              webmSession.abort();
+              clearPendingAvatarWaiter();
+              setAvatarState(null);
+              setRenderState('cancelled');
+              return;
+            }
+            await webmSession.encodeCanvasFrame(canvas, f);
+            updateProgressThrottled(f + 1);
+            if ((f + 1) % 4 === 0) {
+              await yieldWithoutTimerClamp();
+            }
+          }
+          clearPendingAvatarWaiter();
+          setAvatarState(null);
+          if (cancelRef.current) {
+            webmSession.abort();
+            setRenderState('cancelled');
+            return;
+          }
+          setRenderState('encoding');
+          const webmBlob = await webmSession.finalize();
+          if (!cancelRef.current) {
+            setVideoUrl(URL.createObjectURL(webmBlob));
+            setRenderState('done');
+          }
+          return;
+        } catch (webmWcErr) {
+          webmSession?.abort();
+          clearPendingAvatarWaiter();
+          setAvatarState(null);
+          if (cancelRef.current) {
+            setRenderState('cancelled');
+            return;
+          }
+          console.warn(
+            'WebCodecs WebM falló, usando captura MediaRecorder:',
+            webmWcErr
+          );
+          setRenderState('rendering');
+          setProgressFrame(0);
+        }
+      }
+
+      // Fallback WebM in browser (for browsers without WebCodecs VideoEncoder)
+      setRenderEngineLabel('WebM navegador');
+      const captureCanvas = document.createElement('canvas');
+      captureCanvas.width = renderW;
+      captureCanvas.height = renderH;
+      const captureCtx = captureCanvas.getContext('2d', { alpha: false });
+      if (!captureCtx) {
+        throw new Error('No se pudo inicializar el lienzo de captura WebM.');
+      }
+
+      const stream = captureCanvas.captureStream(0);
+      const videoTrack = stream.getVideoTracks()[0] as
+        | (MediaStreamTrack & { requestFrame?: () => void })
+        | undefined;
       const chunks: BlobPart[] = [];
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-        ? 'video/webm;codecs=vp9'
-        : 'video/webm';
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+        ? 'video/webm;codecs=vp8'
+        : MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+          ? 'video/webm;codecs=vp9'
+          : 'video/webm';
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, {
+          mimeType,
+          videoBitsPerSecond: 6_000_000,
+        });
+      } catch {
+        recorder = new MediaRecorder(stream, { mimeType });
+      }
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
 
       const finishedPromise = new Promise<Blob>((resolve) => {
         recorder.onstop = () => {
+          stream.getTracks().forEach((t) => t.stop());
           resolve(new Blob(chunks, { type: 'video/webm' }));
         };
       });
 
+      const frameIntervalMs = 1000 / Math.max(1, composition.fps);
       recorder.start();
+      let nextDeadline = performance.now();
+
       for (let f = 0; f < totalFramesToRender; f++) {
         if (cancelRef.current) {
           recorder.stop();
+          clearPendingAvatarWaiter();
           setAvatarState(null);
           setRenderState('cancelled');
           return;
         }
-        await drawFrame2D(
-          ctx,
-          f,
-          renderW,
-          renderH,
-          elements,
-          hasSeenAvatarGlbRef
+        await drawFrame2D(ctx, f, renderW, renderH, elements);
+        if (cancelRef.current) {
+          recorder.stop();
+          clearPendingAvatarWaiter();
+          setAvatarState(null);
+          setRenderState('cancelled');
+          return;
+        }
+
+        const nowBeforeEmit = performance.now();
+        const waitMs = nextDeadline - nowBeforeEmit;
+        if (waitMs > 1) {
+          await new Promise((r) => window.setTimeout(r, waitMs));
+        }
+        if (cancelRef.current) {
+          recorder.stop();
+          clearPendingAvatarWaiter();
+          setAvatarState(null);
+          setRenderState('cancelled');
+          return;
+        }
+
+        captureCtx.drawImage(canvas, 0, 0);
+        if (typeof videoTrack?.requestFrame === 'function') {
+          videoTrack.requestFrame();
+        }
+        const emitTime = performance.now();
+        nextDeadline = Math.max(
+          nextDeadline + frameIntervalMs,
+          emitTime + frameIntervalMs * 0.65
         );
-        setProgressFrame(f + 1);
-        await new Promise((r) => setTimeout(r, 12));
+        updateProgressThrottled(f + 1);
       }
 
-      recorder.stop();
+      // Hold the last frame briefly before stopping MediaRecorder so its duration is preserved
+      await new Promise((r) =>
+        window.setTimeout(r, Math.max(80, Math.ceil(frameIntervalMs * 2)))
+      );
+      clearPendingAvatarWaiter();
       setAvatarState(null);
+      recorder.stop();
       const webmBlob = await finishedPromise;
       if (!cancelRef.current) {
         setVideoUrl(URL.createObjectURL(webmBlob));
         setRenderState('done');
       }
     } catch (err) {
+      abortActiveServerStream();
+      clearPendingAvatarWaiter();
       setAvatarState(null);
       if (!cancelRef.current) {
         setRenderError(
@@ -1103,6 +1520,8 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
 
   const cancelRender = () => {
     cancelRef.current = true;
+    abortActiveServerStream();
+    clearPendingAvatarWaiter('Renderizado cancelado por el usuario.');
     setAvatarState(null);
     setRenderState('cancelled');
   };
@@ -1160,22 +1579,25 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="export-modal-title"
     >
-      {/* Hidden offscreen 3D stage used for deterministic Avatar3D capture */}
+      {/* In-viewport layered 3D stage at renderW x renderH so Chromium never occlusion-culls WebGL */}
       {(renderState === 'rendering' || renderState === 'encoding') && avatarState && (
         <div
           ref={avatarHostRef}
           aria-hidden="true"
           style={{
             position: 'fixed',
-            left: '-20000px',
+            left: 0,
             top: 0,
-            width: composition.width,
-            height: composition.height,
+            width: renderW,
+            height: renderH,
+            opacity: 0.01,
+            zIndex: 0,
+            overflow: 'hidden',
             pointerEvents: 'none',
           }}
         >
@@ -1183,6 +1605,8 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
             frame={avatarState.localFrame}
             config={{
               ...composition,
+              width: renderW,
+              height: renderH,
               durationInFrames: avatarState.durationInFrames,
             }}
           >
@@ -1230,12 +1654,18 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
                   ? avatarState.props.animationName
                   : ''
               }
+              syncRender={true}
+              renderNonce={avatarState.renderNonce}
+              onFrameDrawn={handleAvatarFrameDrawn}
             />
           </RemotionProvider>
         </div>
       )}
 
-      <div className="w-full max-w-2xl bg-[#121826] border border-slate-800 rounded-xl overflow-hidden max-h-[92vh] flex flex-col">
+      {/* Modal backdrop above hidden WebGL capture layer */}
+      <div className="fixed inset-0 bg-black/75 z-[5]" aria-hidden="true" />
+
+      <div className="relative z-10 w-full max-w-2xl bg-[#121826] border border-slate-800 rounded-xl overflow-hidden max-h-[92vh] flex flex-col">
         <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between shrink-0">
           <h2
             id="export-modal-title"
@@ -1247,6 +1677,8 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
             type="button"
             onClick={() => {
               cancelRef.current = true;
+              abortActiveServerStream();
+              clearPendingAvatarWaiter('Modal de exportación cerrado.');
               setAvatarState(null);
               onClose();
             }}
@@ -1352,9 +1784,9 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
                 </button>
               </div>
 
-              {composition.durationInFrames > MAX_EXPORT_FRAMES && (
+              {effectiveDurationFrames > MAX_EXPORT_FRAMES && (
                 <div className="px-3 py-2 rounded-lg bg-amber-950/30 border border-amber-700/40 text-[11px] text-amber-200">
-                  La composición dura {composition.durationInFrames}f; esta exportación procesará los primeros {MAX_EXPORT_FRAMES} fotogramas ({(MAX_EXPORT_FRAMES / Math.max(1, composition.fps)).toFixed(1)}s).
+                  La composición dura {effectiveDurationFrames}f; esta exportación procesará los primeros {MAX_EXPORT_FRAMES} fotogramas ({(MAX_EXPORT_FRAMES / Math.max(1, composition.fps)).toFixed(1)}s).
                 </div>
               )}
 
@@ -1363,17 +1795,17 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
                   <div className="flex items-center justify-between text-xs font-mono tabular-nums">
                     <span className="text-slate-300">
                       {renderState === 'rendering'
-                        ? `Capturando fotograma ${progressFrame} / ${totalFramesToRender}`
+                        ? `Capturando fotograma ${progressFrame} / ${totalFramesToRender}${renderEngineLabel ? ` (${renderEngineLabel})` : ''}`
                         : renderState === 'encoding'
-                          ? 'Codificando MP4 H.264 + mezcla AAC en FFmpeg...'
+                          ? `Finalizando MP4 (${renderEngineLabel || 'FFmpeg'})...`
                           : renderState === 'done'
-                            ? `Renderizado ${outputFormat.toUpperCase()} completado`
+                            ? `Renderizado ${outputFormat.toUpperCase()} completado${renderEngineLabel ? ` (${renderEngineLabel})` : ''}`
                             : renderState === 'error'
                               ? 'Error durante la exportación'
                               : 'Renderizado cancelado (recursos liberados)'}
                     </span>
                     <span className="text-blue-400">
-                      {renderState === 'encoding' ? 'FFmpeg...' : `${pct}%`}
+                      {renderState === 'encoding' ? 'Finalizando...' : `${pct}%`}
                     </span>
                   </div>
                   <div className="h-2.5 bg-[#0B0F17] rounded-full overflow-hidden border border-slate-800">
